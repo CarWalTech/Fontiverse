@@ -4,13 +4,10 @@ verify_ssl = true
 name = "pypi"
 
 [packages]
-sip = "*"
 pyqt6 = "*"
 html5lib = "*"
 requests = "*"
-selenium = "*"
 bs4 = "*"
-pycurl = "*"
 
 [dev-packages]
 

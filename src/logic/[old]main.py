@@ -44,7 +44,7 @@ class MainWindow(QWidget):
         csv.field_size_limit(sys.maxsize)
 
         self.setWindowTitle('PyQt Label Widget')
-        self.setGeometry(100, 100, 320, 210)
+        self.setGeometry(0, 0, 1080, 720)
 
         # create a QLabel widget
         default_label = QLabel('This is a QLabel widget with default font')

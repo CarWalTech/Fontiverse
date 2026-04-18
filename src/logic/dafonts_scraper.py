@@ -1,345 +1,166 @@
-from enum import Enum
-import sys
-from bs4 import BeautifulSoup, ResultSet
-from bs4.element import Tag
-import bs4
-import requests
 import os
 import re
 import json
+import time
 import datetime
 import traceback
-
-from selenium import webdriver
-from selenium.webdriver.remote.webdriver import *
-from selenium.webdriver.common.by import By
+import requests
+from bs4 import BeautifulSoup, Tag
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 from ..paths import ROOT_DIR
 
-class LogLevel(Enum):
-    Lowest=0
-    Locations=1
-    Steps=2
-    StepDetail=3
-    SuperDetail=4
-    PreStepDetail=5
-    Warnings=6
+CACHE_MAX_AGE_DAYS = 7
+MAX_WORKERS = 8
+REQUEST_DELAY = 0.5  # seconds between requests per thread
 
 
 class DaFonts_Scraper:
 
-    def getUrlContent(url):
-        import pycurl
-        import certifi
-        from io import BytesIO
+    _session: requests.Session = None
 
-        buffer = BytesIO()
-        c = pycurl.Curl()
-        c.setopt(pycurl.URL, url)
-        c.setopt(pycurl.WRITEDATA, buffer)
-        c.setopt(pycurl.CAINFO, certifi.where())
-        c.perform()
-        c.close()
+    def _get_session() -> requests.Session:
+        if DaFonts_Scraper._session is None:
+            DaFonts_Scraper._session = requests.Session()
+            DaFonts_Scraper._session.headers.update({"User-Agent": "Mozilla/5.0"})
+        return DaFonts_Scraper._session
 
-        body = buffer.getvalue()
-        # Body is a byte string.
-        # We have to know the encoding in order to print it to a text file
-        # such as standard output.
-        result = body.decode('iso-8859-1')
-        return result
+    def _get_soup(url: str) -> BeautifulSoup:
+        time.sleep(REQUEST_DELAY)
+        response = DaFonts_Scraper._get_session().get(url)
+        response.raise_for_status()
+        return BeautifulSoup(response.content, features="html5lib")
 
-    def isDebug():
-        return False
-    
-    def isLogging(logLevel: int = 0):
-        match logLevel:
-            case LogLevel.Lowest: 
-                return True
-            case LogLevel.Locations: 
-                return True
-            case LogLevel.Steps: 
-                return True
-            case LogLevel.StepDetail: 
-                return False
-            case LogLevel.PreStepDetail: 
-                return False
-            case LogLevel.SuperDetail: 
-                return False
-            case LogLevel.Warnings: 
-                return True
-            case _: 
-                return True
-    
-    def get_themes_info(driver: WebDriver):
+    def _is_cache_fresh(path: str) -> bool:
+        if not os.path.exists(path):
+            return False
+        age = datetime.datetime.now() - datetime.datetime.fromtimestamp(os.path.getmtime(path))
+        return age.days < CACHE_MAX_AGE_DAYS
 
+    def get_themes(soup: BeautifulSoup) -> dict:
         themes = {}
-
-        table_div: WebElement = driver.find_element(By.CSS_SELECTOR, '#menuthemes')
-        theme_links: list[WebElement] = table_div.find_elements(by=By.CSS_SELECTOR, value='a')
-
-        # alpha_ = re.compile('\w')
-
         category = None
 
-        for theme_link in theme_links:
-            if DaFonts_Scraper.isLogging(LogLevel.StepDetail): print(f'cat: {theme_link.get_attribute("innerHTML")} link: {theme_link.get_attribute("href")}')
-            key = theme_link.get_attribute("innerHTML").strip().replace(' ', '_')
-            key = re.sub('\W', '', key)
-            if DaFonts_Scraper.isLogging(LogLevel.StepDetail): print(f'key: {key}')
+        table_div: Tag = soup.find(id='menuthemes')
+        for link in table_div.find_all('a'):
+            href = link.get('href', '')
+            key = re.sub(r'\W', '', link.text.strip().replace(' ', '_'))
 
-            if re.search('bitmap.php', theme_link.get_attribute("href")):
-                if DaFonts_Scraper.isLogging(LogLevel.Warnings): print(f'WARNING: skipping bitmap fonts.')
-            elif re.search('mtheme', theme_link.get_attribute("href")):
+            if re.search('bitmap.php', href):
+                print(f'Skipping bitmap fonts.')
+            elif re.search('mtheme', href):
                 category = key
                 themes[category] = {}
             elif category is not None:
-                themes[category][key] = theme_link.get_attribute("href")
+                themes[category][key] = href
             else:
-                if DaFonts_Scraper.isLogging(LogLevel.Warnings): print(f'WARNING: skipping {key} because no {category} is set.')
+                print(f'Skipping {key}: no category set.')
 
         return themes
-    
-    def get_fonts_soup(url, category, theme, free_only: bool = False):
-        fonts = []
-        fonts_per_page = 200
-        url += f'&sort=date&fpp={fonts_per_page}'
+
+    def get_fonts(url: str, category: str, theme: str, free_only: bool = False) -> list:
+        url += '&sort=date&fpp=200'
 
         if free_only:
             url += '&l[]=10&l[]=1'
 
-        content = DaFonts_Scraper.getUrlContent(url)
-        driver = BeautifulSoup(content, features="html5lib")
-        if DaFonts_Scraper.isLogging(LogLevel.Locations): print(url)
-
-        # max_page_count
-        noindex_div: Tag = driver.find_all(class_="noindex")[0]
-        page_links: ResultSet[Tag] = noindex_div.find_all('a')
+        soup = DaFonts_Scraper._get_soup(url)
+        noindex_div = soup.find_all(class_="noindex")[0]
         max_page_count = 1
-        for l in page_links:
+        for link in noindex_div.find_all('a'):
             try:
-                num = int(l.text)
-                max_page_count = max(max_page_count, num)
+                max_page_count = max(max_page_count, int(link.text))
             except ValueError:
                 pass
 
-        if DaFonts_Scraper.isLogging(LogLevel.PreStepDetail): print(max_page_count)
-
-        for i in range(max_page_count):
-            page_num = i + 1
-            page_url = url + '&page=' + str(page_num)
-
-            if DaFonts_Scraper.isLogging(LogLevel.Steps): 
-                print(f"Page: {page_num}/{max_page_count}")
-                print(f"Link: {page_url}")
-
-            found_fonts = DaFonts_Scraper.collect_font_info_soup(page_url, category, theme)
-            fonts.extend(found_fonts)
-
-            if DaFonts_Scraper.isDebug():
-                break
-        
-        return fonts
-
-        # max_page_count
-
-    def get_fonts_driver(driver: WebDriver, url, category, theme, free_only: bool = False):
-        fonts = []
-        fonts_per_page = 200
-        url += f'&sort=date&fpp={fonts_per_page}'
-
-        if free_only:
-            url += '&l[]=10&l[]=1'
-
-        driver.get(url)
-        if DaFonts_Scraper.isLogging(LogLevel.Locations): print(url)
-
-        # max_page_count
-        noindex_div: WebElement = driver.find_elements(by=By.CSS_SELECTOR, value=".noindex")[0]
-        page_links: list[WebElement] = noindex_div.find_elements(by=By.CSS_SELECTOR, value='a')
-        max_page_count = 1
-        for l in page_links:
-            try:
-                num = int(l.text)
-                max_page_count = max(max_page_count, num)
-            except ValueError:
-                pass
-
-        if DaFonts_Scraper.isLogging(LogLevel.PreStepDetail): print(max_page_count)
-
-        for i in range(max_page_count):
-            page_num = i + 1
-            page_url = url + '&page=' + str(page_num)
-
-            if DaFonts_Scraper.isLogging(LogLevel.Steps): 
-                print(f"Page: {page_num}/{max_page_count}")
-                print(f"Link: {page_url}")
-
-            found_fonts = DaFonts_Scraper.collect_font_info_driver(driver, page_url, category, theme)
-            fonts.extend(found_fonts)
-
-            if DaFonts_Scraper.isDebug():
-                break
-        
-        return fonts
-
-        # max_page_count
-
-    def collect_font_info_soup(page_url: str, category, theme):
+        def fetch_page(page_num):
+            page_url = f"{url}&page={page_num}"
+            print(f"[{category}/{theme}] Page {page_num}/{max_page_count}")
+            page_soup = DaFonts_Scraper._get_soup(page_url)
+            return DaFonts_Scraper._collect_fonts(page_soup, category, theme)
 
         fonts = []
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+            futures = {executor.submit(fetch_page, p): p for p in range(1, max_page_count + 1)}
+            for future in as_completed(futures):
+                fonts.extend(future.result())
 
-        driver = BeautifulSoup(DaFonts_Scraper.getUrlContent(page_url), features="html5lib")
-        
-        info_elements = driver.select('.lv1left')
-        download_elements = driver.select('.dl')
+        return fonts
 
-        if DaFonts_Scraper.isLogging(LogLevel.PreStepDetail): print(f"Info Elements: {len(info_elements)}, Download Elements: {len(download_elements)}")
+    def _collect_fonts(soup: BeautifulSoup, category: str, theme: str) -> list:
+        fonts = []
 
-        assert(len(info_elements) == len(download_elements))
+        info_elements = soup.select('.lv1left')
+        download_elements = soup.select('.dl')
 
-        for i in range(len(info_elements)):
-            info_e = info_elements[i]
-            download_e = download_elements[i]
+        assert len(info_elements) == len(download_elements)
 
-            info_links = info_e.select('a')
-            if len(info_links) < 2:
+        for info_e, download_e in zip(info_elements, download_elements):
+            links = info_e.select('a')
+            if len(links) < 2:
                 continue
-            font_name = info_links[0].text
-            font_link = info_links[0]['href'].split('?')[0]
-            font_creator = info_links[1].text
-            font_download = download_e['href']
-            if DaFonts_Scraper.isLogging(LogLevel.StepDetail): print(f"Font #{i+1}: {font_name}")
 
-            font = {
-                'name': font_name,
-                'dafont_link': font_link,
-                'creator': font_creator,
-                'download': font_download,
+            fonts.append({
+                'name': links[0].text,
+                'dafont_link': links[0]['href'].split('?')[0],
+                'creator': links[1].text,
+                'download': download_e['href'],
                 'category': category,
                 'theme': theme,
-            }
+            })
 
-            fonts.append(font)
-
-            # if debug:
-            #   break
-        
         return fonts
 
-    def collect_font_info_driver(driver: WebDriver, page_url: str, category, theme):
-        fonts = []
-
-        driver.get(page_url)
-        
-        info_elements = driver.find_elements(by=By.CSS_SELECTOR, value='.lv1left')
-        download_elements = driver.find_elements(by=By.CSS_SELECTOR, value='.dl')
-
-        if DaFonts_Scraper.isLogging(LogLevel.PreStepDetail): print(f"Info Elements: {len(info_elements)}, Download Elements: {len(download_elements)}")
-
-        assert(len(info_elements) == len(download_elements))
-
-        for i in range(len(info_elements)):
-            info_e = info_elements[i]
-            download_e = download_elements[i]
-
-            info_links = info_e.find_elements(by=By.CSS_SELECTOR, value='a')
-            if len(info_links) < 2:
-                continue
-            font_name = info_links[0].text
-            font_link = info_links[0].get_attribute('href').split('?')[0]
-            font_creator = info_links[1].text
-            font_download = download_e.get_attribute('href')
-            if DaFonts_Scraper.isLogging(LogLevel.StepDetail): print(f"Font #{i+1}: {font_name}")
-
-            font = {
-                'name': font_name,
-                'dafont_link': font_link,
-                'creator': font_creator,
-                'download': font_download,
-                'category': category,
-                'theme': theme,
-            }
-
-            fonts.append(font)
-
-            # if debug:
-            #   break
-        
-        return fonts
-
-    def scrape():   
-        themes_cache: str = "{0}/resources/cache/dafont-themes.json".format(ROOT_DIR)
-        out_path: str = "{0}/resources/cache/dafont-list.json".format(ROOT_DIR)
-
-        use_themes_cache = True
-        update_themes_cache = True
-
-        free_only = False
-        
-
+    def scrape(free_only: bool = False) -> dict:
+        themes_cache = f"{ROOT_DIR}/resources/cache/dafont-themes.json"
+        out_path = f"{ROOT_DIR}/resources/cache/dafont-list.json"
+        font_list = {}
 
         try:
-            options = webdriver.FirefoxOptions()
-            options.page_load_strategy = 'eager'
-            options.add_argument("--headless")
-            options.set_preference('permissions.default.image', 2)
-            options.set_preference("permissions.default.stylesheet", 2)
-            options.set_preference("javascript.enabled", 'false')
-            options.set_preference('dom.ipc.plugins.enabled.libflashplayer.so', 'false')
+            # Return font list from cache if it's fresh
+            if DaFonts_Scraper._is_cache_fresh(out_path):
+                print("Font list cache is fresh, loading from disk.")
+                with open(out_path, 'r') as f:
+                    return json.load(f)
 
-            driver = webdriver.Firefox(options=options)
-            driver.get("https://www.dafont.com/")
-            assert "DaFont" in driver.title
-
-            if use_themes_cache and os.path.exists(themes_cache) and not update_themes_cache:
-                f = open(themes_cache, 'r')
-                themes = json.load(f)
+            # Load or fetch themes
+            if DaFonts_Scraper._is_cache_fresh(themes_cache):
+                with open(themes_cache, 'r') as f:
+                    themes = json.load(f)
             else:
-                if not os.path.exists(os.path.dirname(themes_cache)):
-                    os.makedirs(os.path.dirname(themes_cache))
-                    
-                themes = DaFonts_Scraper.get_themes_info(driver)
-                if update_themes_cache:
-                    f = open(themes_cache, 'w') 
-                    json.dump(themes, f, indent=4) 
-                    f.close()
+                soup = DaFonts_Scraper._get_soup("https://www.dafont.com/")
+                themes = DaFonts_Scraper.get_themes(soup)
+                os.makedirs(os.path.dirname(themes_cache), exist_ok=True)
+                with open(themes_cache, 'w') as f:
+                    json.dump(themes, f, indent=4)
 
-            if DaFonts_Scraper.isLogging(LogLevel.SuperDetail): print(themes)
-
+            # Fetch all themes concurrently
             all_fonts = []
+            theme_tasks = [
+                (url, category, theme)
+                for category, theme_map in themes.items()
+                for theme, url in theme_map.items()
+            ]
 
-            for category in themes.keys():
-                for theme in themes[category].keys():
-                    #fonts = DaFonts_Scraper.get_fonts_driver(driver, themes[category][theme], category, theme, free_only)
-                    fonts = DaFonts_Scraper.get_fonts_soup(themes[category][theme], category, theme, free_only)
-                    all_fonts.extend(fonts)
-
-                    if DaFonts_Scraper.isDebug():
-                        break
-                if DaFonts_Scraper.isDebug():
-                    break
-
-            if DaFonts_Scraper.isLogging(LogLevel.SuperDetail): print(all_fonts)
-
-            d_name = 'dafonts-'
-            if free_only:
-                d_name += 'free'
-            else:
-                d_name += 'nonfree'
+            with ThreadPoolExecutor(max_workers=MAX_WORKERS) as executor:
+                futures = {
+                    executor.submit(DaFonts_Scraper.get_fonts, url, category, theme, free_only): (category, theme)
+                    for url, category, theme in theme_tasks
+                }
+                for future in as_completed(futures):
+                    all_fonts.extend(future.result())
 
             font_list = {
-                'dataset_name': d_name,
+                'dataset_name': f"dafonts-{'free' if free_only else 'nonfree'}",
                 'date': str(datetime.datetime.now()),
-                'font_info': all_fonts
+                'font_info': all_fonts,
             }
 
             os.makedirs(os.path.dirname(out_path), exist_ok=True)
-            f = open(out_path, 'w') 
-            json.dump(font_list, f, indent=4) 
-            f.close()
+            with open(out_path, 'w') as f:
+                json.dump(font_list, f, indent=4)
+
         except Exception:
-           print(traceback.format_exc())
-        finally:
-            driver.close()
+            print(traceback.format_exc())
 
         return font_list

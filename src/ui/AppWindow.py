@@ -6,14 +6,13 @@ import sys
 
 from .pages.BrowserPage import BrowserPage
 
-
 class AppWindow(QMainWindow):
     def __init__(self, parent=None):
         super().__init__(parent)
         self.mainWidget = BrowserPage(self)
         self.setCentralWidget(self.mainWidget)
-        self.setWindowTitle("MainWindow")
-        self.setMinimumSize(500,500)
+        self.setWindowTitle("Fontiverse -- A font management tool")
+        self.setMinimumSize(1080,720)
 
 
 
